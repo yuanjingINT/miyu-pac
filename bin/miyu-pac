@@ -1,0 +1,594 @@
+#!/usr/bin/env python3
+"""miyu pac — search / install / remove Miyu packages, shorin-pac style TUI.
+
+Usage (interactive terminal):
+  miyu pac [关键词]        全屏 TUI 搜索并安装（Tab 多选，回车确认）
+  miyu pacr [关键词]       全屏 TUI 搜索已装包并卸载
+  miyu pac --plain         简单选择器（老模式，没有底部预览）
+  miyu pac --list [关键词] 只列出，不安装
+  miyu pac --info <编号>   查看某个包的详情
+
+脚本/管道（非交互）：
+  miyu pac <精确编号>      直接安装；模糊关键词只列出匹配结果
+
+数据来源是 `miyu pkg search --format json`（官方软件源索引）。
+安装/卸载走 `miyu pkg install/remove`，由核心自己确认。
+没有 fzf 时退回编号列表选择。
+"""
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unicodedata
+
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+DIM = "\033[90m"
+BOLD = "\033[1m"
+RESET = "\033[0m"
+
+
+def find_miyu():
+    # Prefer the REAL binary. In a Miyu sandbox `which miyu` points at a
+    # `miyu call` shim that refuses to run from plain terminal children,
+    # which would break the TUI when launched from tmux/a terminal.
+    for cand in ("/usr/lib/miyu/miyu", shutil.which("miyu")):
+        if cand and os.path.exists(cand):
+            return cand
+    return "miyu"
+
+
+MIYU = find_miyu()
+
+
+def resolve_self():
+    arg0 = sys.argv[0] or ""
+    if "/" in arg0:
+        p = os.path.realpath(arg0)
+        if os.path.exists(p):
+            return p
+    found = shutil.which(arg0) if arg0 else None
+    if found:
+        return os.path.realpath(found)
+    return os.path.realpath(arg0) if arg0 else ""
+
+
+SELF = resolve_self()
+
+
+def run_miyu(args):
+    return subprocess.run([MIYU] + args, capture_output=True, text=True)
+
+
+def load_index():
+    """Return list of package dicts from the official index."""
+    r = run_miyu(["pkg", "search", "--format", "json"])
+    if r.returncode != 0 or not r.stdout.strip():
+        print("无法读取软件源索引：", (r.stderr or r.stdout).strip()[:300], file=sys.stderr)
+        return []
+    try:
+        data = json.loads(r.stdout)
+    except json.JSONDecodeError:
+        print("软件源索引解析失败。", file=sys.stderr)
+        return []
+    # The real binary returns {"generated":...,"packages":[...]} while the
+    # `miyu call` shim returns a bare list. Accept both.
+    if isinstance(data, dict):
+        pkgs = data.get("packages")
+        data = pkgs if isinstance(pkgs, list) else []
+    if not isinstance(data, list):
+        return []
+    # Drop blocked ids (renamed placeholders) if present.
+    seen = set()
+    out = []
+    for p in data:
+        if not isinstance(p, dict):
+            continue
+        pid = p.get("package") or p.get("id")
+        if not pid or pid in seen:
+            continue
+        seen.add(pid)
+        if p.get("blocked"):
+            continue
+        if "package" not in p and "id" in p:
+            p = dict(p)
+            p["package"] = pid
+        out.append(p)
+    return out
+
+
+def load_installed_ids():
+    r = run_miyu(["pkg", "list"])
+    ids = set()
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if not line or ":" not in line:
+            continue
+        pid = line.split(":", 1)[0].strip()
+        # `miyu pkg list` annotates some rows, e.g. "Turned off." after a
+        # space. The package id itself never contains spaces.
+        pid = pid.split()[0] if pid.split() else ""
+        if pid:
+            ids.add(pid)
+    return ids
+
+
+def clean(s):
+    return str(s or "").replace("\t", " ").replace("\n", " ").strip()
+
+
+def disp_width(s):
+    w = 0
+    for ch in s:
+        w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return w
+
+
+def pad(s, width):
+    return s + " " * max(0, width - disp_width(s))
+
+
+def fmt_row(p):
+    inst = p.get("installed")
+    ver = p.get("version") or "-"
+    dl = p.get("downloads")
+    flag = ""
+    if inst:
+        flag = " [已装 %s]" % inst if inst != ver else " [已装]"
+    off = "" if p.get("official") else " (社区)"
+    return "%s | %s v%s%s%s 下载:%s | %s" % (
+        p.get("package", "?"), clean(p.get("name")), ver, flag, off,
+        dl if dl is not None else "-", clean(p.get("summary")))
+
+
+def filter_pkgs(pkgs, keywords):
+    if not keywords:
+        return pkgs
+    out = []
+    for p in pkgs:
+        hay = " ".join(str(p.get(k) or "") for k in ("package", "name", "summary")).lower()
+        if all(k.lower() in hay for k in keywords):
+            out.append(p)
+    return out
+
+
+def detail_lines(p):
+    prov = p.get("provides") or {}
+    prov_parts = []
+    for kind, items in prov.items():
+        if items:
+            prov_parts.append("%s: %s" % (kind, ", ".join(str(x) for x in items)))
+    lines = [
+        ("来源", "官方软件源" if p.get("official") else "社区包"),
+        ("编号", p.get("package") or "-"),
+        ("名称", clean(p.get("name")) or "-"),
+        ("版本", p.get("version") or "-"),
+        ("已装版本", p.get("installed") or "未安装"),
+        ("类型", p.get("kind") or "-"),
+        ("描述", clean(p.get("summary")) or "-"),
+        ("下载量", "%s（本周 %s）" % (p.get("downloads"), p.get("downloads_week") or "-")),
+        ("发布日期", str(p.get("published") or "-")[:10]),
+        ("许可证", p.get("license") or "-"),
+        ("来源标识", p.get("source") or "-"),
+        ("提供", "; ".join(prov_parts) or "-"),
+        ("依赖", ", ".join(p.get("depends") or []) or "无"),
+    ]
+    if p.get("contents"):
+        lines.append(("内容包", ", ".join(str(x) for x in p["contents"])))
+    label_w = max(disp_width(k) for k, _ in lines)
+    return ["%s%s : %s" % (pad(k, label_w), "", v) for k, v in lines]
+
+
+def print_detail(p):
+    print("\n".join(detail_lines(p)))
+
+
+# ---------------------------------------------------------------- cache
+
+def cache_path(mode):
+    return os.path.join(tempfile.gettempdir(),
+                        "miyu-pac-%s-%s.json" % (mode, os.getuid()))
+
+
+def write_cache(mode, by_id):
+    path = cache_path(mode)
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(by_id, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return path
+
+
+def load_cache(mode):
+    try:
+        with open(cache_path(mode), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+# ---------------------------------------------------------------- rows
+
+def status_field(p, mode):
+    # NOTE: raw ANSI codes must never land in fzf rows fed on stdin — fzf
+    # only interprets them with --ansi, which would break tab/tab field
+    # parsing and the {2} preview placeholder. Keep rows PLAIN text and
+    # let fzf's own --color scheme do the highlighting instead.
+    inst = p.get("installed")
+    ver = p.get("version") or "-"
+    if mode == "remove":
+        return "✓ [已装]"
+    if inst:
+        if inst == ver:
+            return "✓ [已装]"
+        return "▲ [有新版]"
+    return ""
+
+
+def tui_row(p, mode):
+    source = "官方" if p.get("official") else "社区"
+    ver = clean(p.get("version")) or "-"
+    return "\t".join([
+        pad(source, 4),
+        pad(clean(p.get("package")), 26),
+        pad(clean(p.get("name")), 26),
+        pad(ver, 14),
+        status_field(p, mode),
+    ])
+
+
+def build_pool(mode):
+    """Return (pool, by_id). pool is the list of package dicts shown."""
+    pkgs = load_index()
+    if mode == "install":
+        by_id = {p.get("package"): p for p in pkgs if p.get("package")}
+        return pkgs, by_id
+    installed_ids = load_installed_ids()
+    pool = [p for p in pkgs
+            if p.get("package") in installed_ids or p.get("installed")]
+    by_id = {p.get("package"): p for p in pool if p.get("package")}
+    for pid in sorted(installed_ids):
+        if pid not in by_id:
+            synth = {
+                "package": pid, "name": pid, "version": "-",
+                "installed": "已装", "official": False,
+                "summary": "本机包，不在软件源索引中",
+                "provides": {}, "depends": [], "contents": [],
+            }
+            pool.append(synth)
+            by_id[pid] = synth
+    pool.sort(key=lambda p: str(p.get("package") or ""))
+    return pool, by_id
+
+
+def emit_internal_list(mode):
+    pool, by_id = build_pool(mode)
+    write_cache(mode, by_id)
+    for p in pool:
+        print(tui_row(p, mode))
+    return 0
+
+
+def do_preview(mode, pid):
+    data = load_cache(mode)
+    p = data.get(pid)
+    if p is None:
+        print("%s 在索引里没有详情。" % pid)
+        return 0
+    print("\n".join(detail_lines(p)))
+    return 0
+
+
+# ---------------------------------------------------------------- pickers
+
+def fzf_tui(mode, query):
+    """Full-screen shorin-style fzf. Returns list of ids, [] if cancelled,
+    or None when fzf is not available."""
+    fzf = shutil.which("fzf")
+    if not fzf:
+        return None
+    pool, by_id = build_pool(mode)
+    if not pool:
+        print("没有可显示的包。")
+        return []
+    write_cache(mode, by_id)
+    rows = [tui_row(p, mode) for p in pool]
+    action = "安装" if mode == "install" else "卸载"
+    prompt = "pac> " if mode == "install" else "pacr> "
+    header = ("Tab:多选 | Enter:%s | Ctrl+R:刷新 | Esc:退出\n"
+              "↑↓移动 · Shift+↑↓滚动预览 · Alt+A全选" % action)
+    preview_cmd = "%s %s --preview %s {2}" % (
+        shlex.quote(sys.executable), shlex.quote(SELF), mode)
+    reload_cmd = "%s %s --internal-list %s" % (
+        shlex.quote(sys.executable), shlex.quote(SELF), mode)
+    args = [
+        fzf, "--multi", "--layout=reverse", "--reverse" if False else "--no-mouse",
+        "--prompt", prompt, "--query", query,
+        "--border=rounded", "--delimiter=\t", "--nth=1..5", "--with-nth=1..5",
+        "--header", header,
+        "--pointer=▌", "--marker=✓",
+        "--color=pointer:#fb7185,marker:#4ade80,header:#7dd3fc,info:#64748b",
+        "--preview", preview_cmd,
+        "--preview-window=down:42%,border,wrap",
+        "--preview-label= 详情 ",
+        "--bind", "ctrl-r:reload(%s)" % reload_cmd,
+        "--bind", "shift-up:preview-up,shift-down:preview-down",
+        "--bind", "alt-a:select-all",
+        "--bind", "alt-d:deselect-all",
+    ]
+    proc = subprocess.run(args, input="\n".join(rows) + "\n",
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        return []
+    ids = []
+    for line in proc.stdout.splitlines():
+        fields = line.split("\t")
+        pid = fields[1].strip() if len(fields) > 1 else line.split()[1] if len(line.split()) > 1 else ""
+        if pid:
+            ids.append(pid)
+    return ids
+
+
+def fzf_pick_plain(rows, prompt):
+    fzf = shutil.which("fzf")
+    if not fzf:
+        return None
+    proc = subprocess.run(
+        [fzf, "--multi", "--prompt", prompt, "--ansi",
+         "--header", "Enter 选择 · Tab 多选 · Esc 取消"],
+        input="\n".join(rows), capture_output=True, text=True)
+    if proc.returncode != 0:
+        return []
+    ids = []
+    for line in proc.stdout.splitlines():
+        pid = line.split(" | ", 1)[0].strip()
+        if pid:
+            ids.append(pid)
+    return ids
+
+
+def pick_numbered(pool):
+    print("用编号选择（多个用逗号分隔，回车留空取消）：")
+    for i, p in enumerate(pool, 1):
+        print(" %2d. %s" % (i, fmt_row(p)))
+    ans = input("> ").strip()
+    if not ans:
+        return []
+    by_id = {p.get("package"): p for p in pool if p.get("package")}
+    ids = []
+    for tok in ans.replace(",", " ").split():
+        try:
+            n = int(tok)
+            if 1 <= n <= len(pool):
+                ids.append(pool[n - 1]["package"])
+        except ValueError:
+            if tok in by_id:
+                ids.append(tok)
+    return ids
+
+
+# ---------------------------------------------------------------- confirm box
+
+def wrap_display(s, width):
+    lines, cur, curw = [], "", 0
+    for ch in s:
+        chw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if cur and curw + chw > width:
+            lines.append(cur)
+            cur, curw = "", 0
+        cur += ch
+        curw += chw
+    if cur or not lines:
+        lines.append(cur)
+    return lines
+
+
+def confirm_box(title, body_lines):
+    cols = shutil.get_terminal_size((80, 24)).columns
+    inner = max(28, min(cols - 4, 96))
+    top_dashes = inner - disp_width(title) - 3
+    print()
+    print("╭─ %s %s╮" % (title, "─" * max(0, top_dashes)))
+    for line in body_lines:
+        for sub in wrap_display(line, inner - 2):
+            print("│ %s│" % pad(" " + sub, inner - 1))
+    print("╰%s╯" % ("─" * inner))
+    ans = input(BOLD + "是否继续？输入 y 继续，回车取消 > " + RESET).strip().lower()
+    return ans in ("y", "yes")
+
+
+# ---------------------------------------------------------------- actions
+
+def install_one(pid):
+    print("正在安装 %s …" % pid)
+    return subprocess.run([MIYU, "pkg", "install", pid]).returncode == 0
+
+
+def remove_one(pid):
+    print("正在卸载 %s …" % pid)
+    return subprocess.run([MIYU, "pkg", "remove", pid]).returncode == 0
+
+
+def run_batch(mode, ids, by_id):
+    verb = "安装" if mode == "install" else "卸载"
+    todo, skipped = [], []
+    for pid in ids:
+        p = by_id.get(pid) or {"package": pid, "name": pid, "version": "-"}
+        if mode == "install" and p.get("installed") and p.get("installed") == (p.get("version") or "-"):
+            skipped.append(pid)
+        else:
+            todo.append((pid, p))
+    if not todo:
+        for pid in skipped:
+            print("%s 已经装着了（%s），跳过。" % (pid, by_id[pid].get("installed")))
+        return 0
+    body = []
+    for pid, p in todo:
+        extra = ""
+        if mode == "install" and p.get("installed"):
+            extra = "（已装 %s，将升级到 %s）" % (p.get("installed"), p.get("version"))
+        body.append("%s %s v%s %s" % (pid, clean(p.get("name")), p.get("version") or "-", extra))
+    if mode == "install" and any(not p.get("official") for _, p in todo):
+        body.append("提示：含社区包，建议安装前先用插件审查确认安全。")
+    if mode == "remove":
+        body.append("卸载后配置保留；连配置一起删：miyu pkg remove -n <编号>")
+    body.append("将%s以上 %d 个包。" % (verb, len(todo)))
+    if not confirm_box("miyu %s 确认" % ("pac" if mode == "install" else "pacr"), body):
+        print("已取消。")
+        return 0
+    ok = fail = 0
+    for pid, _p in todo:
+        good = install_one(pid) if mode == "install" else remove_one(pid)
+        if good:
+            ok += 1
+            print("✓ %s 已%s" % (pid, "安装" if mode == "install" else "卸载"))
+        else:
+            fail += 1
+            print("✗ %s %s失败" % (pid, verb))
+    for pid in skipped:
+        print("- %s 已装着，跳过" % pid)
+    print("完成：成功 %d，跳过 %d，失败 %d。" % (ok, len(skipped), fail))
+    return 0 if fail == 0 else 1
+
+
+# ---------------------------------------------------------------- commands
+
+def parse_install_args(argv):
+    opts = {"list": False, "plain": False, "tui": False, "info": None}
+    keywords = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--list", "-l"):
+            opts["list"] = True
+        elif a == "--plain":
+            opts["plain"] = True
+        elif a == "--tui":
+            opts["tui"] = True
+        elif a == "--info" and i + 1 < len(argv):
+            opts["info"] = argv[i + 1]
+            i += 1
+        elif not a.startswith("-"):
+            keywords.append(a)
+        i += 1
+    return opts, keywords
+
+
+def cmd_install(argv):
+    opts, keywords = parse_install_args(argv)
+    pkgs = load_index()
+    if not pkgs:
+        return 1
+    by_id = {p.get("package"): p for p in pkgs if p.get("package")}
+
+    if opts["info"]:
+        p = by_id.get(opts["info"])
+        if p:
+            print_detail(p)
+            return 0
+        print("软件源里没有编号 %s" % opts["info"])
+        return 1
+
+    # Non-interactive exact id: install directly (scripts / agents).
+    if (keywords and len(keywords) == 1 and keywords[0] in by_id
+            and not opts["list"] and not sys.stdin.isatty()):
+        p = by_id[keywords[0]]
+        if p.get("installed") and p.get("installed") == (p.get("version") or "-"):
+            print("%s 已经装着了（%s）。" % (p["package"], p["installed"]))
+            return 0
+        return 0 if install_one(p["package"]) else 1
+
+    if opts["list"] or not sys.stdin.isatty():
+        matches = filter_pkgs(pkgs, keywords)
+        if not matches:
+            print("没有匹配「%s」的包。" % " ".join(keywords))
+            return 1
+        for p in matches:
+            print(fmt_row(p))
+        if not opts["list"]:
+            print("\n非交互模式只列出结果。用编号安装：miyu pac <编号>")
+        return 0
+
+    # Interactive terminal.
+    if opts["plain"]:
+        pool = filter_pkgs(pkgs, keywords)
+        if not pool:
+            print("没有匹配的包。")
+            return 1
+        ids = fzf_pick_plain([fmt_row(p) for p in pool], "pac> ")
+        if ids is None:
+            ids = pick_numbered(pool)
+    else:
+        ids = fzf_tui("install", " ".join(keywords))
+        if ids is None:
+            ids = pick_numbered(filter_pkgs(pkgs, keywords))
+    if not ids:
+        print("已取消。")
+        return 0
+    return run_batch("install", ids, by_id)
+
+
+def cmd_remove(argv):
+    opts, keywords = parse_install_args(argv)
+    pool, by_id = build_pool("remove")
+    matches = filter_pkgs(pool, keywords)
+
+    if opts["list"] or not sys.stdin.isatty():
+        if not matches:
+            print("已装包里没有匹配的。")
+            return 1
+        for p in matches:
+            print(fmt_row(p))
+        if not opts["list"]:
+            print("\n非交互模式只列出结果。用编号卸载：miyu pacr <编号>")
+        return 0
+
+    if opts["plain"]:
+        if not matches:
+            print("已装包里没有匹配的。")
+            return 1
+        ids = fzf_pick_plain([fmt_row(p) for p in matches], "pacr> ")
+        if ids is None:
+            ids = pick_numbered(matches)
+    else:
+        ids = fzf_tui("remove", " ".join(keywords))
+        if ids is None:
+            ids = pick_numbered(matches)
+    if not ids:
+        print("已取消。")
+        return 0
+    return run_batch("remove", ids, by_id)
+
+
+def usage():
+    print("用法: miyu pac [关键词]        TUI 搜索并安装 Miyu 插件")
+    print("      miyu pac --plain         简单选择器（无预览）")
+    print("      miyu pac --list [关键词] 只列出，不安装")
+    print("      miyu pac --info <编号>   查看包详情")
+    print("      miyu pacr [关键词]       TUI 搜索已装包并卸载")
+    print("      miyu pacr --list         列出已装的包")
+    print("TUI 按键：Tab 多选 · Enter 确认 · Ctrl+R 刷新 · Shift+↑↓ 预览滚动 · Esc 退出")
+
+
+def main(argv):
+    if argv and argv[0] == "--internal-list" and len(argv) > 1:
+        return emit_internal_list(argv[1])
+    if argv and argv[0] == "--preview" and len(argv) > 2:
+        return do_preview(argv[1], argv[2])
+    if argv and argv[0] == "remove":
+        return cmd_remove(argv[1:])
+    if argv and argv[0] in ("-h", "--help", "help"):
+        usage()
+        return 0
+    return cmd_install(argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
