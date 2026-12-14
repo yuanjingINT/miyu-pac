@@ -1,0 +1,19 @@
+[package]
+version = "0.2.0"
+name = { en = "Miyu pac", zh = "Miyu pac 插件搜索安装" }
+summary = { en = "Search, install and remove Miyu packages in a shorin-pac style full-screen TUI: miyu pac <name>", zh = "像 shorin-pac 一样的全屏 TUI 搜、装、卸 Miyu 插件：miyu pac <名字>" }
+author = "yuanjingINT"
+upstream = "https://github.com/yuanjingINT/miyu-pac"
+license = "MIT"
+icon = "package-search"
+
+[[command]]
+name = "pac"
+program = "miyu-pac"
+about = { en = "Search and install Miyu packages", zh = "搜索并安装 Miyu 插件" }
+
+[[command]]
+name = "pacr"
+program = "miyu-pac"
+args = ["remove"]
+about = { en = "Search and remove Miyu packages", zh = "搜索并卸载 Miyu 插件" }
